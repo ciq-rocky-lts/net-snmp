@@ -11,7 +11,7 @@ Summary:    A collection of SNMP protocol tools and libraries
 Name:       net-snmp
 Version:    5.9.1
 # Upstream has added new features in 17%%{?dist}.1, so we're only bumping to .0.1
-Release:    17%{?dist}.0.1
+Release:    17%{?dist}.0.2
 Epoch:      1
 
 License:    BSD
@@ -516,6 +516,9 @@ LD_LIBRARY_PATH=%{buildroot}/%{_libdir} make test
 %{_libdir}/libnetsnmptrapd*.so.%{soname}*
 
 %changelog
+* Tue Mar 03 2026 Jeff Uphoff <juphoff@ciq.com> - 1:5.9.1-17.0.2
+- Increment release for multilib i686 rebuild
+
 * Fri Jan 16 2026 Jonathan Dieter <jdieter@ciq.com> - 1:5.9.1-17.0.1
 - Fix CVE-2025-68615 using upstream patch
 
