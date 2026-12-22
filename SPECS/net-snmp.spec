@@ -10,7 +10,7 @@
 Summary:    A collection of SNMP protocol tools and libraries
 Name:       net-snmp
 Version:    5.8
-Release:    32.1%{?dist}.0.1
+Release:    32.2%{?dist}.0.1
 Epoch:      1
 
 License:    BSD
@@ -96,6 +96,14 @@ Patch1007:  net-snmp-5.8-notify-filter-persist.patch
 Patch1008:  net-snmp-5.8-notify-filter-mask-restore.patch
 Patch1009:  net-snmp-5.8-notify-filter-skip-inactive.patch
 Patch1010:  net-snmp-5.8-notify-filter-createandwait.patch
+
+# CVE-2026-89147: SMUX unauthenticated denial of service; Red Hat fix
+# plus upstream follow-ups
+Patch1011:  net-snmp-5.8-CVE-2026-89147.patch
+# SNMP-NOTIFICATION-MIB: validate filter rows restored from the persistent file
+Patch1012:  net-snmp-5.8-notify-filter-restore-validate.patch
+# SMUX: tie the authentication timeout to its connection (proposed upstream)
+Patch1013:  net-snmp-5.8-smux-auth-timer.patch
 
 # Modern RPM API means at least EL6
 Patch101:   net-snmp-5.8-modern-rpm-api.patch
@@ -290,6 +298,9 @@ rm -r python
 %patch1008 -p1 -b .notify-filter-mask-restore
 %patch1009 -p1 -b .notify-filter-skip-inactive
 %patch1010 -p1 -b .notify-filter-createandwait
+%patch1011 -p1 -b .CVE-2026-89147
+%patch1012 -p1 -b .notify-filter-restore-validate
+%patch1013 -p1 -b .smux-auth-timer
 
 %ifarch sparc64 s390 s390x
 # disable failing test - see https://bugzilla.redhat.com/show_bug.cgi?id=680697
@@ -542,6 +553,14 @@ LD_LIBRARY_PATH=%{buildroot}/%{_libdir} make test
 %{_libdir}/libnetsnmptrapd*.so.%{soname}*
 
 %changelog
+* Tue Dec 22 2026 Jeff Uphoff <juphoff@ciq.com> - 1:5.8-32.2.0.1
+- Fix CVE-2026-89147: an unauthenticated client that connected to the
+  SMUX port and sent no data blocked snmpd
+- Validate SNMP-NOTIFICATION-MIB filter rows restored from the
+  persistent file
+- Tie the SMUX authentication timeout to its connection and clean up
+  the peer when it expires
+
 * Mon Dec 21 2026 Jeff Uphoff <juphoff@ciq.com> - 1:5.8-32.1.0.1
 - Fix SNMP-NOTIFICATION-MIB notification filtering: notificationFilter
   entries were not applied to notifications sent to trapsess/trapsink
