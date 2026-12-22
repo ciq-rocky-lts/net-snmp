@@ -1,0 +1,163 @@
+From 596e909022e36efbb4e778c8eea02308c0d93cbd Mon Sep 17 00:00:00 2001
+From: Bart Van Assche <bvanassche@acm.org>
+Date: Sun, 29 Nov 2026 07:22:30 -0800
+Subject: [PATCH] SNMP-NOTIFICATION-MIB: Validate restored filter integer
+ columns
+
+Parse ASN_INTEGER columns (snmpNotifyFilterType,
+snmpNotifyFilterStorageType, and snmpNotifyFilterRowStatus) directly from
+the input buffer into a local int variable using strtol() before assigning
+to the u_long fields, avoiding strict aliasing violations, upper-32-bit
+corruption on LP64 big-endian platforms, and silent truncation of oversized
+or quoted tokens. Validate each restored enum range, require active or
+notInService RowStatus on every restored row (rejecting unactivatable
+notReady rows), and skip legacy persisted rows whose StorageType is not
+persistent (readOnly, volatile, or other) so removed notificationFilter
+config entries and volatile rows are not resurrected on restart/upgrade.
+
+Fixes: 9417abf105e7 ("- new MFD snmpNotifyFilterTable")
+
+[CIQ backport to net-snmp 5.9.1: NEWS hunk dropped. The restore checks
+ are added after the end-of-line check and before the "inserting row"
+ debug message, as upstream; there they are followed by the
+ CONTAINER_FIND() duplicate-row check of upstream b9681d85c, which is
+ not included, so that hunk was applied by hand. The other code hunks
+ only have line offsets. Code changes otherwise as upstream.]
+---
+ .../snmpNotifyFilterTable_interface.c         | 84 ++++++++++++++++---
+ 1 file changed, 71 insertions(+), 13 deletions(-)
+
+diff --git a/agent/mibgroup/snmp-notification-mib/snmpNotifyFilterTable/snmpNotifyFilterTable_interface.c b/agent/mibgroup/snmp-notification-mib/snmpNotifyFilterTable/snmpNotifyFilterTable_interface.c
+--- a/agent/mibgroup/snmp-notification-mib/snmpNotifyFilterTable/snmpNotifyFilterTable_interface.c
++++ b/agent/mibgroup/snmp-notification-mib/snmpNotifyFilterTable/snmpNotifyFilterTable_interface.c
+@@ -40,6 +40,9 @@
+ #include "snmpNotifyFilterTable.h"
+ 
+ 
++#include <errno.h>
++#include <limits.h>
++
+ #include <net-snmp/agent/table_container.h>
+ #include <net-snmp/library/container.h>
+ 
+@@ -2238,7 +2241,8 @@
+      * end of the line, something went wrong. Log message,
+      * delete the row and bail.
+      */
+-    if ((buf == NULL) || (*buf != LINE_TERM_CHAR)) {
++    if ((buf == NULL) || (*buf != LINE_TERM_CHAR) ||
++        skip_white(buf + 1) != NULL) {
+         snmp_log(LOG_ERR,
+                  "error parsing snmpNotifyFilterTable row around column %d",
+                  col);
+@@ -2246,6 +2250,23 @@
+         return;
+     }
+ 
++    if (rowreq_ctx->data.snmpNotifyFilterRowStatus != ROWSTATUS_ACTIVE &&
++        rowreq_ctx->data.snmpNotifyFilterRowStatus != ROWSTATUS_NOTINSERVICE) {
++        snmp_log(LOG_ERR,
++                 "error parsing snmpNotifyFilterTable row; missing RowStatus\n");
++        snmpNotifyFilterTable_release_rowreq_ctx(rowreq_ctx);
++        return;
++    }
++
++    if (!snmpNotifyFilterTable_container_should_save(rowreq_ctx)) {
++        DEBUGMSGTL(("internal:snmpNotifyFilterTable:"
++                    "_snmpNotifyFilterTable_container_row_restore",
++                    "skipping non-persistent row (storageType=%lu)\n",
++                    rowreq_ctx->data.snmpNotifyFilterStorageType));
++        snmpNotifyFilterTable_release_rowreq_ctx(rowreq_ctx);
++        return;
++    }
++
+     DEBUGMSGTL(("internal:snmpNotifyFilterTable:_snmpNotifyFilterTable_container_row_restore", "inserting row\n"));
+ 
+     /*
+@@ -2319,12 +2340,33 @@
+     return buf;
+ }
+ 
++static char *
++_snmpNotifyFilterTable_read_int(char *buf, int *val)
++{
++    char           *endptr;
++    long            parsed;
++
++    if (NULL == buf || NULL == val || *buf == '\0' || *buf == '+' ||
++        isspace((unsigned char) *buf))
++        return NULL;
++    errno = 0;
++    parsed = strtol(buf, &endptr, 10);
++    if (errno != 0 || endptr == buf ||
++        (*endptr != '\0' && !isspace((unsigned char) *endptr)) ||
++        parsed < INT_MIN || parsed > INT_MAX)
++        return NULL;
++    *val = (int) parsed;
++    return skip_white(endptr);
++}
++
+ /************************************************************
+  * _snmpNotifyFilterTable_container_col_restore
+  */
+ static char    *_snmpNotifyFilterTable_container_col_restore
+     (snmpNotifyFilterTable_rowreq_ctx * rowreq_ctx, u_int col, char *buf) {
+     size_t          len;
++    int             val;
++
+     if ((NULL == rowreq_ctx) || (NULL == buf)) {
+         snmp_log(LOG_ERR, "bad parameter in "
+                  "_snmpNotifyFilterTable_container_col_restore\n");
+@@ -2374,24 +2416,40 @@
+         break;
+ 
+     case COLUMN_SNMPNOTIFYFILTERTYPE:   /** INTEGER = ASN_INTEGER */
+-        len = sizeof(rowreq_ctx->data.snmpNotifyFilterType);
+-        buf = read_config_read_memory(ASN_INTEGER, buf,
+-                                      (char *) &rowreq_ctx->data.
+-                                      snmpNotifyFilterType, &len);
++        buf = _snmpNotifyFilterTable_read_int(buf, &val);
++        if (buf == NULL ||
++            (val != SNMPNOTIFYFILTERTYPE_INCLUDED &&
++             val != SNMPNOTIFYFILTERTYPE_EXCLUDED))
++            return NULL;
++        rowreq_ctx->data.snmpNotifyFilterType = val;
+         break;
+ 
+     case COLUMN_SNMPNOTIFYFILTERSTORAGETYPE:   /** StorageType = ASN_INTEGER */
+-        len = sizeof(rowreq_ctx->data.snmpNotifyFilterStorageType);
+-        buf = read_config_read_memory(ASN_INTEGER, buf,
+-                                      (char *) &rowreq_ctx->data.
+-                                      snmpNotifyFilterStorageType, &len);
++        buf = _snmpNotifyFilterTable_read_int(buf, &val);
++        if (buf == NULL ||
++            (val != STORAGETYPE_OTHER &&
++             val != STORAGETYPE_VOLATILE &&
++             val != STORAGETYPE_NONVOLATILE &&
++             val != STORAGETYPE_PERMANENT &&
++             val != STORAGETYPE_READONLY))
++            return NULL;
++        rowreq_ctx->data.snmpNotifyFilterStorageType = val;
+         break;
+ 
+     case COLUMN_SNMPNOTIFYFILTERROWSTATUS:   /** RowStatus = ASN_INTEGER */
+-        len = sizeof(rowreq_ctx->data.snmpNotifyFilterRowStatus);
+-        buf = read_config_read_memory(ASN_INTEGER, buf,
+-                                      (char *) &rowreq_ctx->data.
+-                                      snmpNotifyFilterRowStatus, &len);
++        buf = _snmpNotifyFilterTable_read_int(buf, &val);
++        if (buf == NULL)
++            return NULL;
++        /*
++         * Older releases stored createAndWait rows with RowStatus 5; normalize
++         * them to notInService on restore for backwards compatibility.
++         */
++        if (val == ROWSTATUS_CREATEANDWAIT)
++            val = ROWSTATUS_NOTINSERVICE;
++        if (val != ROWSTATUS_ACTIVE &&
++            val != ROWSTATUS_NOTINSERVICE)
++            return NULL;
++        rowreq_ctx->data.snmpNotifyFilterRowStatus = val;
+         break;
+ 
+     default:
