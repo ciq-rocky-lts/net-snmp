@@ -1,0 +1,736 @@
+From dc074a876093cf711aec418589ffdcc8d21d6c77 Mon Sep 17 00:00:00 2001
+From: Bart Van Assche <bvanassche@acm.org>
+Date: Sun, 29 Nov 2026 07:22:29 -0800
+Subject: [PATCH] SNMP-NOTIFICATION-MIB: Unify filter row storage
+
+Unify snmpNotifyFilter_data_storage with snmpNotifyFilterTable_rowreq_ctx
+in snmpNotifyFilterTable_data_storage.h so both the notificationFilter
+config path and the MFD table implementation store the same row structure
+in the shared container. Previously, notificationFilter inserted a smaller
+1952-byte struct while MFD callbacks cast container items to the 1992-byte
+snmpNotifyFilterTable_rowreq_ctx, causing heap out-of-bounds reads and
+writes on StorageType, RowStatus, undo, and flag fields during persistence
+saves, SNMP walks, and SET operations.
+
+Route MFD row allocation and release through
+snmpNotifyFilter_storage_alloc() and snmpNotifyFilter_storage_dispose()
+such that every row in the container is allocated, counted and freed in
+the same way. Initialize config rows as ST_READONLY and RS_ACTIVE. Convert
+the profile name characters to unsigned char when building the OID index
+since the profile name is now stored as a char array. Wire data_storage
+init/shutdown via config_require and win32/mib_module_*.h, reference-count
+init/shutdown in data_storage, and invoke them from
+init/shutdown_snmpNotifyFilterTable() so the shared container stays alive
+until the MIB table unregisters and also cleans up properly under
+"-I snmpNotifyFilterTable".
+
+Fixes: de8bc3c2d4ac ("separate notification storage from MIB implementation")
+
+[CIQ backport to net-snmp 5.8: needs upstream a1d35a12c (5.9.5) for
+ context. NEWS hunk dropped. man/snmpd.conf.5.def hunk dropped: the
+ read-only enforcement it documents comes from the later upstream
+ 973796278, which is not included. The added config_require() line has
+ no trailing ';', matching 5.8, which predates upstream 85cedab5a. The
+ two #include lines added to snmpNotifyFilterTable_data_storage.h are
+ omitted: 5.8's configure scans MIB module headers with cpp, and in
+ 5.8 <net-snmp/library/container.h> pulls in transport headers whose
+ config_require() lines make configure fail ("requires module
+ SocketBase"). Every file that includes this header already includes
+ net-snmp-config.h and net-snmp-includes.h first. Code changes otherwise
+ as upstream.]
+---
+ .../snmpNotifyFilterTable/snmpNotifyFilterTable.c  |   17 ++
+ .../snmpNotifyFilterTable/snmpNotifyFilterTable.h  |  107 +--------------
+ .../snmpNotifyFilterTable_data_storage.c           |  147 ++++++++++++--------
+ .../snmpNotifyFilterTable_data_storage.h           |   84 +++++++++--
+ .../snmpNotifyFilterTable_interface.c              |   15 --
+ win32/mib_module_includes.h                        |    1 
+ win32/mib_module_inits.h                           |    1 
+ win32/mib_module_shutdown.h                        |    1 
+ win32/net-snmp/agent/mib_module_config.h           |    3 
+ 9 files changed, 185 insertions(+), 191 deletions(-)
+
+diff --git a/agent/mibgroup/snmp-notification-mib/snmpNotifyFilterTable/snmpNotifyFilterTable.c b/agent/mibgroup/snmp-notification-mib/snmpNotifyFilterTable/snmpNotifyFilterTable.c
+index 251712e..947fd65 100644
+--- a/agent/mibgroup/snmp-notification-mib/snmpNotifyFilterTable/snmpNotifyFilterTable.c
++++ b/agent/mibgroup/snmp-notification-mib/snmpNotifyFilterTable/snmpNotifyFilterTable.c
+@@ -57,8 +57,13 @@ init_snmpNotifyFilterTable(void)
+     /*
+      * here we initialize all the tables we're planning on supporting
+      */
+-    if (should_init("snmpNotifyFilterTable"))
++    if (should_init("snmpNotifyFilterTable") &&
++        snmpNotifyFilterTable_user_context_p == NULL) {
++        init_snmpNotifyFilterTable_data_storage();
+         initialize_table_snmpNotifyFilterTable();
++        if (snmpNotifyFilterTable_user_context_p == NULL)
++            shutdown_snmpNotifyFilterTable_data_storage();
++    }
+ 
+ }                               /* init_snmpNotifyFilterTable */
+ 
+@@ -68,8 +73,11 @@ init_snmpNotifyFilterTable(void)
+ void
+ shutdown_snmpNotifyFilterTable(void)
+ {
+-    if (should_init("snmpNotifyFilterTable"))
++    if (should_init("snmpNotifyFilterTable") &&
++        snmpNotifyFilterTable_user_context_p != NULL) {
+         shutdown_table_snmpNotifyFilterTable();
++        shutdown_snmpNotifyFilterTable_data_storage();
++    }
+ 
+ }
+ 
+@@ -99,6 +107,11 @@ initialize_table_snmpNotifyFilterTable(void)
+      */
+     snmpNotifyFilterTable_user_context_p =
+         netsnmp_create_data_list("snmpNotifyFilterTable", NULL, NULL);
++    if (NULL == snmpNotifyFilterTable_user_context_p) {
++        snmp_log(LOG_ERR,
++                 "memory allocation failed in initialize_table_snmpNotifyFilterTable\n");
++        return;
++    }
+ 
+     /*
+      * No support for any flags yet, but in the future you would
+diff --git a/agent/mibgroup/snmp-notification-mib/snmpNotifyFilterTable/snmpNotifyFilterTable.h b/agent/mibgroup/snmp-notification-mib/snmpNotifyFilterTable/snmpNotifyFilterTable.h
+index 2fafea6..15dad16 100644
+--- a/agent/mibgroup/snmp-notification-mib/snmpNotifyFilterTable/snmpNotifyFilterTable.h
++++ b/agent/mibgroup/snmp-notification-mib/snmpNotifyFilterTable/snmpNotifyFilterTable.h
+@@ -26,6 +26,7 @@ extern          "C" {
+      * other required module components 
+      */
+     /* *INDENT-OFF*  */
++config_require(snmp-notification-mib/snmpNotifyFilterTable/snmpNotifyFilterTable_data_storage)
+ config_require(snmp-notification-mib/snmpNotifyFilterTable/snmpNotifyFilterTable_interface)
+ config_require(snmp-notification-mib/snmpNotifyFilterTable/snmpNotifyFilterTable_data_access)
+     /* *INDENT-ON*  */
+@@ -71,109 +72,13 @@ config_require(snmp-notification-mib/snmpNotifyFilterTable/snmpNotifyFilterTable
+      */
+     typedef netsnmp_data_list snmpNotifyFilterTable_registration;
+ 
+-/**********************************************************************/
+     /*
+-     * TODO:110:r: |-> Review snmpNotifyFilterTable data context structure.
+-     * This structure is used to represent the data for snmpNotifyFilterTable.
++     * snmpNotifyFilterTable_data, snmpNotifyFilterTable_undo_data,
++     * snmpNotifyFilterTable_mib_index, and snmpNotifyFilterTable_rowreq_ctx
++     * are defined in snmpNotifyFilterTable_data_storage.h so that both the
++     * MIB table and the data storage layer store the same row type in the
++     * shared container.
+      */
+-    /*
+-     * This structure contains storage for all the columns defined in the
+-     * snmpNotifyFilterTable.
+-     */
+-    typedef struct snmpNotifyFilterTable_data_s {
+-
+-        /*
+-         * snmpNotifyFilterMask(2)/OCTETSTR/ASN_OCTET_STR/char(char)//L/A/W/e/R/D/h
+-         */
+-        char            snmpNotifyFilterMask[16];
+-        size_t          snmpNotifyFilterMask_len;       /* # of char elements, not bytes */
+-
+-        /*
+-         * snmpNotifyFilterType(3)/INTEGER/ASN_INTEGER/long(u_long)//l/A/W/E/r/D/h
+-         */
+-        u_long          snmpNotifyFilterType;
+-
+-        /*
+-         * snmpNotifyFilterStorageType(4)/StorageType/ASN_INTEGER/long(u_long)//l/A/W/E/r/D/h
+-         */
+-        u_long          snmpNotifyFilterStorageType;
+-
+-        /*
+-         * snmpNotifyFilterRowStatus(5)/RowStatus/ASN_INTEGER/long(u_long)//l/A/W/E/r/d/h
+-         */
+-        u_long          snmpNotifyFilterRowStatus;
+-
+-    } snmpNotifyFilterTable_data;
+-
+-
+-    /*
+-     *********************************************************************
+-     * TODO:115:o: |-> Review snmpNotifyFilterTable undo context.
+-     * We're just going to use the same data structure for our
+-     * undo_context. If you want to do something more efficent,
+-     * define your typedef here.
+-     */
+-    typedef snmpNotifyFilterTable_data snmpNotifyFilterTable_undo_data;
+-
+-    /*
+-     * TODO:120:r: |-> Review snmpNotifyFilterTable mib index.
+-     * This structure is used to represent the index for snmpNotifyFilterTable.
+-     */
+-    typedef struct snmpNotifyFilterTable_mib_index_s {
+-
+-        /*
+-         * snmpNotifyFilterProfileName(1)/SnmpAdminString/ASN_OCTET_STR/char(char)//L/A/W/e/R/d/H
+-         */
+-        char            snmpNotifyFilterProfileName[32];
+-        size_t          snmpNotifyFilterProfileName_len;
+-
+-        /*
+-         * snmpNotifyFilterSubtree(1)/OBJECTID/ASN_OBJECT_ID/oid(oid)//L/a/w/e/r/d/h
+-         */
+-        /** 128 - 1(other indexes) - oid length(11) = 115 */
+-        oid             snmpNotifyFilterSubtree[115];
+-        size_t          snmpNotifyFilterSubtree_len;
+-
+-
+-    } snmpNotifyFilterTable_mib_index;
+-
+-
+-
+-    /*
+-     *********************************************************************
+-     * TODO:130:o: |-> Review snmpNotifyFilterTable Row request (rowreq) context.
+-     * When your functions are called, you will be passed a
+-     * snmpNotifyFilterTable_rowreq_ctx pointer.
+-     */
+-    typedef struct snmpNotifyFilterTable_rowreq_ctx_s {
+-
+-    /** this must be first for container compare to work */
+-        netsnmp_index   oid_idx;
+-        oid             oid_tmp[MAX_snmpNotifyFilterTable_IDX_LEN];
+-
+-        snmpNotifyFilterTable_mib_index tbl_idx;
+-
+-        snmpNotifyFilterTable_data data;
+-        snmpNotifyFilterTable_undo_data *undo;
+-        unsigned int    column_set_flags;       /* flags for set columns */
+-
+-
+-        /*
+-         * flags per row. Currently, the first (lower) 8 bits are reserved
+-         * for the user. See mfd.h for other flags.
+-         */
+-        u_int           rowreq_flags;
+-
+-        /*
+-         * TODO:131:o: |   |-> Add useful data to snmpNotifyFilterTable rowreq context.
+-         */
+-
+-        /*
+-         * storage for future expansion
+-         */
+-        netsnmp_data_list *snmpNotifyFilterTable_data_list;
+-
+-    } snmpNotifyFilterTable_rowreq_ctx;
+ 
+     typedef struct snmpNotifyFilterTable_ref_rowreq_ctx_s {
+         snmpNotifyFilterTable_rowreq_ctx *rowreq_ctx;
+diff --git a/agent/mibgroup/snmp-notification-mib/snmpNotifyFilterTable/snmpNotifyFilterTable_data_storage.c b/agent/mibgroup/snmp-notification-mib/snmpNotifyFilterTable/snmpNotifyFilterTable_data_storage.c
+index 81e8eaf..cdd3c48 100644
+--- a/agent/mibgroup/snmp-notification-mib/snmpNotifyFilterTable/snmpNotifyFilterTable_data_storage.c
++++ b/agent/mibgroup/snmp-notification-mib/snmpNotifyFilterTable/snmpNotifyFilterTable_data_storage.c
+@@ -40,6 +40,7 @@ netsnmp_feature_require(CONTAINER_FREE_ALL);
+  **********************************************************************/
+ static netsnmp_container *_container = NULL;
+ static int _active = 0;
++static int _storage_init_count = 0;
+ 
+ static void
+ _snmpNotifyFilter_parse(const char *token, char *buf);
+@@ -71,6 +72,9 @@ snmpNotifyFilter_storage_container_create(void)
+ void
+ init_snmpNotifyFilterTable_data_storage(void)
+ {
++    if (++_storage_init_count != 1)
++        return;
++
+     if (NULL == _container)
+         (void) snmpNotifyFilter_storage_container_create();
+ 
+@@ -82,6 +86,9 @@ init_snmpNotifyFilterTable_data_storage(void)
+ void
+ shutdown_snmpNotifyFilterTable_data_storage(void)
+ {
++    if (_storage_init_count > 0 && --_storage_init_count > 0)
++        return;
++
+     if (NULL == _container)
+         return;
+ 
+@@ -101,6 +108,21 @@ shutdown_snmpNotifyFilterTable_data_storage(void)
+ 
+ }
+ 
++snmpNotifyFilter_data_storage *
++snmpNotifyFilter_storage_alloc(void)
++{
++    snmpNotifyFilter_data_storage *data;
++
++    data = SNMP_MALLOC_TYPEDEF(snmpNotifyFilter_data_storage);
++    if (NULL == data) {
++        snmp_log(LOG_ERR, "memory allocation failed\n");
++        return NULL;
++    }
++    data->oid_idx.oids = data->oid_tmp;
++    ++_active;
++    return data;
++}
++
+ snmpNotifyFilter_data_storage *
+ snmpNotifyFilter_storage_create(const u_char *name, size_t name_len,
+                                 const oid *subtree, size_t subtree_len)
+@@ -115,8 +137,8 @@ snmpNotifyFilter_storage_create(const u_char *name, size_t name_len,
+      * and that their combined length doesn't exceed the table max index len.
+      * (+ 1 is for name length)
+      */
+-    if ((name_len > sizeof(data->snmpNotifyFilterProfileName)) ||
+-        ((subtree_bytes > sizeof(data->snmpNotifyFilterSubtree)) ||
++    if ((name_len > sizeof(data->tbl_idx.snmpNotifyFilterProfileName)) ||
++        ((subtree_bytes > sizeof(data->tbl_idx.snmpNotifyFilterSubtree)) ||
+          ((name_len + subtree_len + 1) > MAX_snmpNotifyFilterTable_IDX_LEN))) {
+         DEBUGMSGTL(("snmpNotifyFilter:storage:create",
+                     "index(es) too long\n"));
+@@ -124,19 +146,20 @@ snmpNotifyFilter_storage_create(const u_char *name, size_t name_len,
+     }
+ 
+     /** allocate memory */
+-    data = SNMP_MALLOC_TYPEDEF(snmpNotifyFilter_data_storage);
+-    if (NULL == data) {
+-        snmp_log(LOG_ERR, "memory allocation failed\n");
++    data = snmpNotifyFilter_storage_alloc();
++    if (NULL == data)
+         return NULL;
+-    }
+-    ++_active;
+ 
+     /** copy data */
+-    data->snmpNotifyFilterProfileName_len = name_len;
+-    memcpy(data->snmpNotifyFilterProfileName, name, name_len);
++    data->tbl_idx.snmpNotifyFilterProfileName_len = name_len;
++    memcpy(data->tbl_idx.snmpNotifyFilterProfileName, name, name_len);
+ 
+-    data->snmpNotifyFilterSubtree_len = subtree_len;
+-    memcpy(data->snmpNotifyFilterSubtree, subtree, subtree_bytes);
++    data->tbl_idx.snmpNotifyFilterSubtree_len = subtree_len;
++    memcpy(data->tbl_idx.snmpNotifyFilterSubtree, subtree, subtree_bytes);
++
++    data->data.snmpNotifyFilterType = SNMPNOTIFYFILTERTYPE_INCLUDED;
++    data->data.snmpNotifyFilterStorageType = ST_READONLY;
++    data->data.snmpNotifyFilterRowStatus = RS_ACTIVE;
+ 
+     return data;
+ }
+@@ -144,6 +167,13 @@ snmpNotifyFilter_storage_create(const u_char *name, size_t name_len,
+ void
+ snmpNotifyFilter_storage_dispose(snmpNotifyFilter_data_storage *data)
+ {
++    if (NULL == data)
++        return;
++    free(data->undo);
++    if (data->oid_idx.oids != NULL && data->oid_idx.oids != data->oid_tmp)
++        free(data->oid_idx.oids);
++    if (data->snmpNotifyFilterTable_data_list != NULL)
++        netsnmp_free_all_list_data(data->snmpNotifyFilterTable_data_list);
+     free(data);
+     --_active;
+ }
+@@ -151,28 +181,31 @@ snmpNotifyFilter_storage_dispose(snmpNotifyFilter_data_storage *data)
+ int
+ snmpNotifyFilter_storage_insert(snmpNotifyFilter_data_storage *data)
+ {
+-    int     rc, i;
++    int     rc;
++    size_t  i;
+     oid     *pos;
+ 
+     if (NULL == data)
+         return SNMPERR_GENERR;
+ 
+-   /*
++    /*
+      * copy oid index and insert row
+      */
++    if (data->oid_idx.oids != NULL && data->oid_idx.oids != data->oid_tmp)
++        free(data->oid_idx.oids);
+     pos = data->oid_idx.oids = data->oid_tmp;
+-    *pos++ = data->snmpNotifyFilterProfileName_len;
++    *pos++ = data->tbl_idx.snmpNotifyFilterProfileName_len;
+     data->oid_idx.len = 1;
+ 
+     /** index: name */
+-    for( i=0; i < data->snmpNotifyFilterProfileName_len;
++    for (i = 0; i < data->tbl_idx.snmpNotifyFilterProfileName_len;
+          ++i, ++data->oid_idx.len)
+-        *pos++ = data->snmpNotifyFilterProfileName[i];
++        *pos++ = (u_char) data->tbl_idx.snmpNotifyFilterProfileName[i];
+ 
+     /** index: subtree */
+-    memcpy(pos, data->snmpNotifyFilterSubtree,
+-           data->snmpNotifyFilterSubtree_len * sizeof(oid));
+-    data->oid_idx.len += data->snmpNotifyFilterSubtree_len;
++    memcpy(pos, data->tbl_idx.snmpNotifyFilterSubtree,
++           data->tbl_idx.snmpNotifyFilterSubtree_len * sizeof(oid));
++    data->oid_idx.len += data->tbl_idx.snmpNotifyFilterSubtree_len;
+ 
+     DEBUGMSGTL(("internal:snmpNotifyFilter", "inserting row\n"));
+     rc = CONTAINER_INSERT(_container, data);
+@@ -211,10 +244,10 @@ snmpNotifyFilter_storage_add(const u_char *profileName, size_t profileName_len,
+     if (NULL == data)
+         return NULL;
+ 
+-    data->snmpNotifyFilterMask_len = filterMask_len;
+-    memcpy(data->snmpNotifyFilterMask, filterMask, filterMask_len);
++    data->data.snmpNotifyFilterMask_len = filterMask_len;
++    memcpy(data->data.snmpNotifyFilterMask, filterMask, filterMask_len);
+ 
+-    data->snmpNotifyFilterType = filterType;
++    data->data.snmpNotifyFilterType = filterType;
+ 
+     if (snmpNotifyFilter_storage_insert(data) != SNMPERR_SUCCESS) {
+         snmpNotifyFilter_storage_dispose(data);
+@@ -244,7 +277,7 @@ snmpNotifyFilter_vacm_view_subtree(const char *profile)
+ 
+     profile_len = strlen(profile);
+     if (0 == profile_len ||
+-        profile_len > sizeof(data->snmpNotifyFilterProfileName) ||
++        profile_len > sizeof(data->tbl_idx.snmpNotifyFilterProfileName) ||
+         profile_len + 1 > MAX_OID_LEN)
+         return NULL;
+ 
+@@ -285,39 +318,39 @@ snmpNotifyFilter_vacm_view_subtree(const char *profile)
+          * must match profile name exactly, and subset will return
+          * longer matches, if they exist.
+          */
+-        if (tmp_idx.oids[0] != data->snmpNotifyFilterProfileName_len)
++        if (tmp_idx.oids[0] != data->tbl_idx.snmpNotifyFilterProfileName_len)
+             continue;
+ 
+-        if (data->snmpNotifyFilterProfileName_len >
++        if (data->tbl_idx.snmpNotifyFilterProfileName_len >
+                 sizeof(tmp[j].viewName) - 2 ||
+-            0 == data->snmpNotifyFilterSubtree_len ||
+-            data->snmpNotifyFilterSubtree_len >= MAX_OID_LEN ||
+-            data->snmpNotifyFilterSubtree_len >
+-                OID_LENGTH(data->snmpNotifyFilterSubtree))
++            0 == data->tbl_idx.snmpNotifyFilterSubtree_len ||
++            data->tbl_idx.snmpNotifyFilterSubtree_len >= MAX_OID_LEN ||
++            data->tbl_idx.snmpNotifyFilterSubtree_len >
++                OID_LENGTH(data->tbl_idx.snmpNotifyFilterSubtree))
+             continue;
+ 
+         /*
+          * exact match, copy data
+          * vacm_viewEntry viewName and viewSubtree are prefixed with length
+          */
+-        tmp[j].viewName[0] = data->snmpNotifyFilterProfileName_len;
+-        memcpy(&tmp[j].viewName[1], data->snmpNotifyFilterProfileName,
++        tmp[j].viewName[0] = data->tbl_idx.snmpNotifyFilterProfileName_len;
++        memcpy(&tmp[j].viewName[1], data->tbl_idx.snmpNotifyFilterProfileName,
+                (u_char) tmp[j].viewName[0]);
+ 
+-        tmp[j].viewSubtree[0] = data->snmpNotifyFilterSubtree_len;
+-        memcpy(&tmp[j].viewSubtree[1], data->snmpNotifyFilterSubtree,
++        tmp[j].viewSubtree[0] = data->tbl_idx.snmpNotifyFilterSubtree_len;
++        memcpy(&tmp[j].viewSubtree[1], data->tbl_idx.snmpNotifyFilterSubtree,
+                tmp[j].viewSubtree[0] * sizeof(oid));
+         tmp[j].viewSubtreeLen = tmp[j].viewSubtree[0] + 1;
+ 
+-        tmp[j].viewMaskLen = data->snmpNotifyFilterMask_len;
+-        if (tmp[j].viewMaskLen > sizeof(data->snmpNotifyFilterMask))
+-            tmp[j].viewMaskLen = sizeof(data->snmpNotifyFilterMask);
++        tmp[j].viewMaskLen = data->data.snmpNotifyFilterMask_len;
++        if (tmp[j].viewMaskLen > sizeof(data->data.snmpNotifyFilterMask))
++            tmp[j].viewMaskLen = sizeof(data->data.snmpNotifyFilterMask);
+         if (tmp[j].viewMaskLen > sizeof(tmp[j].viewMask))
+             tmp[j].viewMaskLen = sizeof(tmp[j].viewMask);
+-        memcpy(tmp[j].viewMask, data->snmpNotifyFilterMask,
++        memcpy(tmp[j].viewMask, data->data.snmpNotifyFilterMask,
+                tmp[j].viewMaskLen);
+ 
+-        tmp[j].viewType = data->snmpNotifyFilterType;
++        tmp[j].viewType = data->data.snmpNotifyFilterType;
+ 
+         tmp[j].next = &tmp[j + 1];
+         ++j;
+@@ -359,32 +392,32 @@ _snmpNotifyFilter_parse(const char *token, char *buf)
+     /*
+      * profile name
+      */
+-    data.snmpNotifyFilterProfileName_len =
+-        sizeof(data.snmpNotifyFilterProfileName);
++    data.tbl_idx.snmpNotifyFilterProfileName_len =
++        sizeof(data.tbl_idx.snmpNotifyFilterProfileName);
+     buf = read_config_read_memory(ASN_OCTET_STR, buf,
+-                                  (char *) &data.snmpNotifyFilterProfileName,
+-                                  (size_t *) &data.snmpNotifyFilterProfileName_len);
++                                  (char *) &data.tbl_idx.snmpNotifyFilterProfileName,
++                                  (size_t *) &data.tbl_idx.snmpNotifyFilterProfileName_len);
+     if (NULL == buf)
+         goto bail;
+ 
+     /*
+      * subtree
+      */
+-    tmp_len = sizeof(data.snmpNotifyFilterSubtree);
++    tmp_len = sizeof(data.tbl_idx.snmpNotifyFilterSubtree);
+     buf = read_config_read_memory(ASN_OBJECT_ID, buf,
+-                                  (char *) &data.snmpNotifyFilterSubtree,
++                                  (char *) &data.tbl_idx.snmpNotifyFilterSubtree,
+                                   (size_t *) &tmp_len);
+     if (NULL == buf)
+         goto bail;
+-    data.snmpNotifyFilterSubtree_len = tmp_len / sizeof(oid);
++    data.tbl_idx.snmpNotifyFilterSubtree_len = tmp_len / sizeof(oid);
+ 
+     /*
+      * mask
+      */
+-    data.snmpNotifyFilterMask_len = sizeof(data.snmpNotifyFilterMask);
++    data.data.snmpNotifyFilterMask_len = sizeof(data.data.snmpNotifyFilterMask);
+     buf = read_config_read_memory(ASN_OCTET_STR, buf,
+-                                  (char *) &data.snmpNotifyFilterMask,
+-                                  (size_t *) &data.snmpNotifyFilterMask_len);
++                                  (char *) &data.data.snmpNotifyFilterMask,
++                                  (size_t *) &data.data.snmpNotifyFilterMask_len);
+     if (buf == NULL)
+         goto bail;
+ 
+@@ -396,9 +429,9 @@ _snmpNotifyFilter_parse(const char *token, char *buf)
+     buf = read_config_read_memory(ASN_OCTET_STR, buf, type_buf,
+                                   (size_t *) &len);
+     if (strcasecmp(type_buf, "included") == 0)
+-        data.snmpNotifyFilterType = 1;
++        data.data.snmpNotifyFilterType = 1;
+     else if (strcasecmp(type_buf, "excluded") == 0)
+-        data.snmpNotifyFilterType = 2;
++        data.data.snmpNotifyFilterType = 2;
+     else {
+         config_perror("type must be 'excluded' or 'included'");
+         goto bail;
+@@ -408,13 +441,13 @@ _snmpNotifyFilter_parse(const char *token, char *buf)
+     if (NULL != buf)
+         snmp_log(LOG_WARNING, "ignoring data after notificationFilter\n");
+ 
+-    row = snmpNotifyFilter_storage_add(data.snmpNotifyFilterProfileName,
+-                                       data.snmpNotifyFilterProfileName_len,
+-                                       data.snmpNotifyFilterSubtree,
+-                                       data.snmpNotifyFilterSubtree_len,
+-                                       data.snmpNotifyFilterMask,
+-                                       data.snmpNotifyFilterMask_len,
+-                                       data.snmpNotifyFilterType);
++    row = snmpNotifyFilter_storage_add((u_char *) data.tbl_idx.snmpNotifyFilterProfileName,
++                                       data.tbl_idx.snmpNotifyFilterProfileName_len,
++                                       data.tbl_idx.snmpNotifyFilterSubtree,
++                                       data.tbl_idx.snmpNotifyFilterSubtree_len,
++                                       (u_char *) data.data.snmpNotifyFilterMask,
++                                       data.data.snmpNotifyFilterMask_len,
++                                       data.data.snmpNotifyFilterType);
+     if (NULL == row)
+         snmp_log(LOG_ERR,"couldn't add notification filter\n");
+ 
+diff --git a/agent/mibgroup/snmp-notification-mib/snmpNotifyFilterTable/snmpNotifyFilterTable_data_storage.h b/agent/mibgroup/snmp-notification-mib/snmpNotifyFilterTable/snmpNotifyFilterTable_data_storage.h
+index a09de34..b7924f4 100644
+--- a/agent/mibgroup/snmp-notification-mib/snmpNotifyFilterTable/snmpNotifyFilterTable_data_storage.h
++++ b/agent/mibgroup/snmp-notification-mib/snmpNotifyFilterTable/snmpNotifyFilterTable_data_storage.h
+@@ -29,43 +29,88 @@ extern          "C" {
+      */
+ #define MAX_snmpNotifyFilterTable_IDX_LEN     117
+ 
+-    typedef struct snmpNotifyFilterTable_data_storage_s {
++    /*
++     * This structure contains storage for all the columns defined in the
++     * snmpNotifyFilterTable.
++     */
++    typedef struct snmpNotifyFilterTable_data_s {
+ 
+-        /** this must be first for container compare to work */
+-        netsnmp_index   oid_idx;
+-        oid             oid_tmp[MAX_snmpNotifyFilterTable_IDX_LEN];
++        /*
++         * snmpNotifyFilterMask(2)/OCTETSTR/ASN_OCTET_STR/char(char)//L/A/W/e/R/D/h
++         */
++        char            snmpNotifyFilterMask[16];
++        size_t          snmpNotifyFilterMask_len;       /* # of char elements, not bytes */
++
++        /*
++         * snmpNotifyFilterType(3)/INTEGER/ASN_INTEGER/long(u_long)//l/A/W/E/r/D/h
++         */
++        u_long          snmpNotifyFilterType;
++
++        /*
++         * snmpNotifyFilterStorageType(4)/StorageType/ASN_INTEGER/long(u_long)//l/A/W/E/r/D/h
++         */
++        u_long          snmpNotifyFilterStorageType;
+ 
+         /*
+-         * snmpNotifyFilterProfileName(1)
+-         * SnmpAdminString/ASN_OCTET_STR/u_char(u_char)//L/A/W/e/R/d/H
++         * snmpNotifyFilterRowStatus(5)/RowStatus/ASN_INTEGER/long(u_long)//l/A/W/E/r/d/h
+          */
+-        u_char          snmpNotifyFilterProfileName[32];
++        u_long          snmpNotifyFilterRowStatus;
++
++    } snmpNotifyFilterTable_data;
++
++    typedef snmpNotifyFilterTable_data snmpNotifyFilterTable_undo_data;
++
++    /*
++     * This structure is used to represent the index for snmpNotifyFilterTable.
++     */
++    typedef struct snmpNotifyFilterTable_mib_index_s {
++
++        /*
++         * snmpNotifyFilterProfileName(1)/SnmpAdminString/ASN_OCTET_STR/char(char)//L/A/W/e/R/d/H
++         */
++        char            snmpNotifyFilterProfileName[32];
+         size_t          snmpNotifyFilterProfileName_len;
+ 
+         /*
+-         * snmpNotifyFilterSubtree(1)
+-         * OBJECTID/ASN_OBJECT_ID/oid(oid)//L/a/w/e/r/d/h
++         * snmpNotifyFilterSubtree(1)/OBJECTID/ASN_OBJECT_ID/oid(oid)//L/a/w/e/r/d/h
+          */
+         /** 128 - 1(other indexes) - oid length(11) = 115 */
+         oid             snmpNotifyFilterSubtree[115];
+         size_t          snmpNotifyFilterSubtree_len;
+ 
+-        /** END OF INDEXES */
++    } snmpNotifyFilterTable_mib_index;
++
++    /*
++     * Row request (rowreq) context stored in the shared snmpNotifyFilterTable
++     * container by both the MFD table implementation and the configuration
++     * file / data storage layer.
++     */
++    typedef struct snmpNotifyFilterTable_rowreq_ctx_s {
++
++        /** this must be first for container compare to work */
++        netsnmp_index   oid_idx;
++        oid             oid_tmp[MAX_snmpNotifyFilterTable_IDX_LEN];
++
++        snmpNotifyFilterTable_mib_index tbl_idx;
++
++        snmpNotifyFilterTable_data data;
++        snmpNotifyFilterTable_undo_data *undo;
++        unsigned int    column_set_flags;       /* flags for set columns */
+ 
+         /*
+-         * snmpNotifyFilterMask(2)
+-         * OCTETSTR/ASN_OCTET_STR/char(u_char)//L/A/W/e/R/D/h
++         * flags per row. Currently, the first (lower) 8 bits are reserved
++         * for the user. See mfd.h for other flags.
+          */
+-        u_char          snmpNotifyFilterMask[16];
+-        size_t          snmpNotifyFilterMask_len;
++        u_int           rowreq_flags;
+ 
+         /*
+-         * snmpNotifyFilterType(3)
+-         * INTEGER/ASN_INTEGER/long(u_long)//l/A/W/E/r/D/h
++         * storage for future expansion
+          */
+-        u_long          snmpNotifyFilterType;
++        netsnmp_data_list *snmpNotifyFilterTable_data_list;
++
++    } snmpNotifyFilterTable_rowreq_ctx;
+ 
+-    } snmpNotifyFilter_data_storage;
++    typedef snmpNotifyFilterTable_rowreq_ctx snmpNotifyFilter_data_storage;
+ 
+     /*
+      *********************************************************************
+@@ -75,6 +120,9 @@ extern          "C" {
+     void            init_snmpNotifyFilterTable_data_storage(void);
+     void            shutdown_snmpNotifyFilterTable_data_storage(void);
+ 
++    snmpNotifyFilter_data_storage *
++    snmpNotifyFilter_storage_alloc(void);
++
+     snmpNotifyFilter_data_storage*
+     snmpNotifyFilter_storage_create(const u_char *snmpNotifyFilterProfileName,
+                                     size_t snmpNotifyFilterProfileName_len,
+diff --git a/agent/mibgroup/snmp-notification-mib/snmpNotifyFilterTable/snmpNotifyFilterTable_interface.c b/agent/mibgroup/snmp-notification-mib/snmpNotifyFilterTable/snmpNotifyFilterTable_interface.c
+index 58cf7b0..6691d3e 100644
+--- a/agent/mibgroup/snmp-notification-mib/snmpNotifyFilterTable/snmpNotifyFilterTable_interface.c
++++ b/agent/mibgroup/snmp-notification-mib/snmpNotifyFilterTable/snmpNotifyFilterTable_interface.c
+@@ -626,7 +626,7 @@ snmpNotifyFilterTable_rowreq_ctx *
+ snmpNotifyFilterTable_allocate_rowreq_ctx(void *user_init_ctx)
+ {
+     snmpNotifyFilterTable_rowreq_ctx *rowreq_ctx =
+-        SNMP_MALLOC_TYPEDEF(snmpNotifyFilterTable_rowreq_ctx);
++        snmpNotifyFilter_storage_alloc();
+ 
+     DEBUGMSGTL(("internal:snmpNotifyFilterTable:snmpNotifyFilterTable_allocate_rowreq_ctx", "called\n"));
+ 
+@@ -636,8 +636,6 @@ snmpNotifyFilterTable_allocate_rowreq_ctx(void *user_init_ctx)
+         return NULL;
+     }
+ 
+-    rowreq_ctx->oid_idx.oids = rowreq_ctx->oid_tmp;
+-
+     rowreq_ctx->snmpNotifyFilterTable_data_list = NULL;
+ 
+     /*
+@@ -669,16 +667,7 @@ snmpNotifyFilterTable_release_rowreq_ctx(snmpNotifyFilterTable_rowreq_ctx *
+ 
+     snmpNotifyFilterTable_rowreq_ctx_cleanup(rowreq_ctx);
+ 
+-    if (rowreq_ctx->undo)
+-        snmpNotifyFilterTable_release_data(rowreq_ctx->undo);
+-
+-    /*
+-     * free index oid pointer
+-     */
+-    if (rowreq_ctx->oid_idx.oids != rowreq_ctx->oid_tmp)
+-        free(rowreq_ctx->oid_idx.oids);
+-
+-    SNMP_FREE(rowreq_ctx);
++    snmpNotifyFilter_storage_dispose(rowreq_ctx);
+ }                               /* snmpNotifyFilterTable_release_rowreq_ctx */
+ 
+ /**
+diff --git a/win32/mib_module_includes.h b/win32/mib_module_includes.h
+index 41dc1f9..8fcaa4d 100644
+--- a/win32/mib_module_includes.h
++++ b/win32/mib_module_includes.h
+@@ -90,6 +90,7 @@
+ #include "mibgroup/notification/snmpNotifyTable.h"
+ #include "mibgroup/notification/snmpNotifyFilterProfileTable.h"
+ #include "mibgroup/snmp-notification-mib/snmpNotifyFilterTable.h"
++#include "mibgroup/snmp-notification-mib/snmpNotifyFilterTable/snmpNotifyFilterTable_data_storage.h"
+ #include "mibgroup/snmp-notification-mib/snmpNotifyFilterTable/snmpNotifyFilterTable.h"
+ #include "mibgroup/target/snmpTargetAddrEntry.h"
+ #include "mibgroup/target/snmpTargetParamsEntry.h"
+diff --git a/win32/mib_module_inits.h b/win32/mib_module_inits.h
+index 13620e3..77ba7f9 100644
+--- a/win32/mib_module_inits.h
++++ b/win32/mib_module_inits.h
+@@ -50,6 +50,7 @@
+   if (should_init("usmStats")) init_usmStats();
+   if (should_init("usmUser")) init_usmUser();
+   if (should_init("snmpNotifyTable")) init_snmpNotifyTable();
++  if (should_init("snmpNotifyFilterTable_data_storage")) init_snmpNotifyFilterTable_data_storage();
+   if (should_init("snmpNotifyFilterTable")) init_snmpNotifyFilterTable();
+   if (should_init("snmpNotifyFilterProfileTable")) init_snmpNotifyFilterProfileTable();
+   if (should_init("snmpTargetAddrEntry")) init_snmpTargetAddrEntry();
+diff --git a/win32/mib_module_shutdown.h b/win32/mib_module_shutdown.h
+index caedf60..8c0feab 100644
+--- a/win32/mib_module_shutdown.h
++++ b/win32/mib_module_shutdown.h
+@@ -1,5 +1,6 @@
+ /* This file is automatically generated by configure.  Do not modify by hand. */
+   if (should_init("proxy")) shutdown_proxy();
++  if (should_init("snmpNotifyFilterTable_data_storage")) shutdown_snmpNotifyFilterTable_data_storage();
+   if (should_init("snmpNotifyFilterTable")) shutdown_snmpNotifyFilterTable();
+  
+ #ifdef USING_UCD_SNMP_MODULE
+diff --git a/win32/net-snmp/agent/mib_module_config.h b/win32/net-snmp/agent/mib_module_config.h
+index 28f7ba7..680f7f0 100644
+--- a/win32/net-snmp/agent/mib_module_config.h
++++ b/win32/net-snmp/agent/mib_module_config.h
+@@ -182,6 +182,9 @@
+  
+ /* Define if compiling with the notification/snmpNotifyFilterTable module files.  */
+ #define USING_NOTIFICATION_SNMPNOTIFYFILTERTABLE_MODULE 1
++#define USING_SNMP_NOTIFICATION_MIB_SNMPNOTIFYFILTERTABLE_MODULE 1
++#define USING_SNMP_NOTIFICATION_MIB_SNMPNOTIFYFILTERTABLE_SNMPNOTIFYFILTERTABLE_MODULE 1
++#define USING_SNMP_NOTIFICATION_MIB_SNMPNOTIFYFILTERTABLE_SNMPNOTIFYFILTERTABLE_DATA_STORAGE_MODULE 1
+  
+ /* Define if compiling with the notification/snmpNotifyFilterProfileTable module files.  */
+ #define USING_NOTIFICATION_SNMPNOTIFYFILTERPROFILETABLE_MODULE 1

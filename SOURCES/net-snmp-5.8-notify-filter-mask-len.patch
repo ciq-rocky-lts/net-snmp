@@ -1,0 +1,24 @@
+From a1d35a12cdb62aa7c71866715843a38f64e0eefc Mon Sep 17 00:00:00 2001
+From: Denis Kamenskii <dekamenskii@mail.ru>
+Date: Fri, 4 Oct 2024 11:45:35 +0300
+Subject: [PATCH] notificationFilter: Fix mask data copying
+
+This change is fixing incorrect filterMask copying when adding a new snmpNotifyFilter
+
+(cherry picked from commit 571696608c260d81d1d686234fea02a132bbe65a)
+---
+ .../snmpNotifyFilterTable/snmpNotifyFilterTable_data_storage.c   | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/agent/mibgroup/snmp-notification-mib/snmpNotifyFilterTable/snmpNotifyFilterTable_data_storage.c b/agent/mibgroup/snmp-notification-mib/snmpNotifyFilterTable/snmpNotifyFilterTable_data_storage.c
+index 7412b55d2c..fb993bc557 100644
+--- a/agent/mibgroup/snmp-notification-mib/snmpNotifyFilterTable/snmpNotifyFilterTable_data_storage.c
++++ b/agent/mibgroup/snmp-notification-mib/snmpNotifyFilterTable/snmpNotifyFilterTable_data_storage.c
+@@ -211,6 +211,7 @@ snmpNotifyFilter_storage_add(const u_char *profileName, size_t profileName_len,
+     if (NULL == data)
+         return NULL;
+ 
++    data->snmpNotifyFilterMask_len = filterMask_len;
+     memcpy(data->snmpNotifyFilterMask, filterMask, filterMask_len);
+ 
+     data->snmpNotifyFilterType = filterType;

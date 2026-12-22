@@ -1,0 +1,33 @@
+From b754d17304bdb7e869c39d36c7bd3a6949e8f8ee Mon Sep 17 00:00:00 2001
+From: Bart Van Assche <bvanassche@acm.org>
+Date: Sun, 29 Nov 2026 07:22:29 -0800
+Subject: [PATCH] SNMP-NOTIFICATION-MIB: Skip filter rows that are not active
+
+RFC 3413 section 6 only lets active snmpNotifyFilterTable rows take part
+in notification filtering. snmpNotifyFilter_vacm_view_subtree() however
+uses every row that matches the profile name, including rows that are
+notInService or notReady. Skip non-active rows.
+
+Fixes: 9417abf105e7 ("- new MFD snmpNotifyFilterTable")
+---
+ .../snmpNotifyFilterTable_data_storage.c                   | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/agent/mibgroup/snmp-notification-mib/snmpNotifyFilterTable/snmpNotifyFilterTable_data_storage.c b/agent/mibgroup/snmp-notification-mib/snmpNotifyFilterTable/snmpNotifyFilterTable_data_storage.c
+index 48f5a0f6b4..ec8efdf296 100644
+--- a/agent/mibgroup/snmp-notification-mib/snmpNotifyFilterTable/snmpNotifyFilterTable_data_storage.c
++++ b/agent/mibgroup/snmp-notification-mib/snmpNotifyFilterTable/snmpNotifyFilterTable_data_storage.c
+@@ -326,6 +326,13 @@ snmpNotifyFilter_vacm_view_subtree(const char *profile)
+         if (tmp_idx.oids[0] != data->tbl_idx.snmpNotifyFilterProfileName_len)
+             continue;
+ 
++        if (data->data.snmpNotifyFilterRowStatus != RS_ACTIVE)
++            continue;
++
++        if (data->data.snmpNotifyFilterType != SNMPNOTIFYFILTERTYPE_INCLUDED &&
++            data->data.snmpNotifyFilterType != SNMPNOTIFYFILTERTYPE_EXCLUDED)
++            continue;
++
+         if (data->tbl_idx.snmpNotifyFilterProfileName_len >
+                 sizeof(tmp[j].viewName) - 2 ||
+             0 == data->tbl_idx.snmpNotifyFilterSubtree_len ||

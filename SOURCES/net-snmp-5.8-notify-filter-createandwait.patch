@@ -1,0 +1,30 @@
+From 22f5488935de3a2db526786d9d1690e2223c32de Mon Sep 17 00:00:00 2001
+From: Bart Van Assche <bvanassche@acm.org>
+Date: Sun, 29 Nov 2026 07:22:29 -0800
+Subject: [PATCH] SNMP-NOTIFICATION-MIB: Move createAndWait rows to
+ notInService
+
+createAndWait is an action and not a state. A row created with
+createAndWait however kept that value as its RowStatus. Transition
+createAndWait rows to notInService in check_dependencies().
+
+Fixes: 9417abf105e7 ("- new MFD snmpNotifyFilterTable")
+---
+ .../snmpNotifyFilterTable/snmpNotifyFilterTable.c             | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/agent/mibgroup/snmp-notification-mib/snmpNotifyFilterTable/snmpNotifyFilterTable.c b/agent/mibgroup/snmp-notification-mib/snmpNotifyFilterTable/snmpNotifyFilterTable.c
+index abd1b2b867..5728d8333f 100644
+--- a/agent/mibgroup/snmp-notification-mib/snmpNotifyFilterTable/snmpNotifyFilterTable.c
++++ b/agent/mibgroup/snmp-notification-mib/snmpNotifyFilterTable/snmpNotifyFilterTable.c
+@@ -1910,6 +1910,10 @@ snmpNotifyFilterTable_check_dependencies(snmpNotifyFilterTable_rowreq_ctx *
+                 }
+                 rowreq_ctx->data.snmpNotifyFilterRowStatus =
+                     ROWSTATUS_ACTIVE;
++            } else if (ROWSTATUS_CREATEANDWAIT ==
++                       rowreq_ctx->data.snmpNotifyFilterRowStatus) {
++                rowreq_ctx->data.snmpNotifyFilterRowStatus =
++                    ROWSTATUS_NOTINSERVICE;
+             }
+         } /* row creation */
+         else {

@@ -10,7 +10,7 @@
 Summary:    A collection of SNMP protocol tools and libraries
 Name:       net-snmp
 Version:    5.8
-Release:    32%{?dist}.0.1
+Release:    32.1%{?dist}.0.1
 Epoch:      1
 
 License:    BSD
@@ -84,6 +84,18 @@ Patch55:    net-snmp-5.8-CVE-2022-24805-24810.patch
 Patch56:    net-snmp-5.8-callback-fix.patch
 Patch57:    net-snmp-5.8-engine-evaluation.patch
 Patch58:    net-snmp-5.9.4-oob-access.patch
+
+# SNMP-NOTIFICATION-MIB notification filtering, upstream issue #342
+Patch1001:  net-snmp-5.8-notify-filter-ncompare.patch
+Patch1002:  net-snmp-5.8-notify-filter-lookup.patch
+Patch1003:  net-snmp-5.8-notify-filter-shutdown.patch
+Patch1004:  net-snmp-5.8-notify-filter-mask-len.patch
+Patch1005:  net-snmp-5.8-notify-filter-mask-copy.patch
+Patch1006:  net-snmp-5.8-notify-filter-row-storage.patch
+Patch1007:  net-snmp-5.8-notify-filter-persist.patch
+Patch1008:  net-snmp-5.8-notify-filter-mask-restore.patch
+Patch1009:  net-snmp-5.8-notify-filter-skip-inactive.patch
+Patch1010:  net-snmp-5.8-notify-filter-createandwait.patch
 
 # Modern RPM API means at least EL6
 Patch101:   net-snmp-5.8-modern-rpm-api.patch
@@ -268,6 +280,16 @@ rm -r python
 %patch57 -p1 -b .engine-evaluation
 %patch58 -p1 -b .oob-access
 %patch101 -p1 -b .modern-rpm-api
+%patch1001 -p1 -b .notify-filter-ncompare
+%patch1002 -p1 -b .notify-filter-lookup
+%patch1003 -p1 -b .notify-filter-shutdown
+%patch1004 -p1 -b .notify-filter-mask-len
+%patch1005 -p1 -b .notify-filter-mask-copy
+%patch1006 -p1 -b .notify-filter-row-storage
+%patch1007 -p1 -b .notify-filter-persist
+%patch1008 -p1 -b .notify-filter-mask-restore
+%patch1009 -p1 -b .notify-filter-skip-inactive
+%patch1010 -p1 -b .notify-filter-createandwait
 
 %ifarch sparc64 s390 s390x
 # disable failing test - see https://bugzilla.redhat.com/show_bug.cgi?id=680697
@@ -520,6 +542,20 @@ LD_LIBRARY_PATH=%{buildroot}/%{_libdir} make test
 %{_libdir}/libnetsnmptrapd*.so.%{soname}*
 
 %changelog
+* Mon Dec 21 2026 Jeff Uphoff <juphoff@ciq.com> - 1:5.8-32.1.0.1
+- Fix SNMP-NOTIFICATION-MIB notification filtering: notificationFilter
+  entries were not applied to notifications sent to trapsess/trapsink
+  destinations with -profile (upstream issue #342)
+- Add the upstream follow-up fix for a use-after-free at snmpd shutdown
+  that the filter fix would otherwise introduce
+- Add upstream follow-up fixes for the shared filter container: store
+  notificationFilter rows in the same structure as SNMP-created rows
+  (out-of-bounds heap reads), apply and bound the filter mask length,
+  persist only nonVolatile and permanent filter rows, restore
+  persisted 16-octet filter masks at full length, ignore filter
+  rows that are not active and let rows created with createAndWait
+  be activated
+
 * Fri Jan 16 2026 Jonathan Dieter <jdieter@ciq.com> - 1:5.8-32.0.1
 - Fix CVE-2025-68615 using upstream patch
 

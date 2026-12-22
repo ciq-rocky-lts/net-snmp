@@ -1,0 +1,56 @@
+From 1672d705202e0f758133707b3a291319bebfdc66 Mon Sep 17 00:00:00 2001
+From: Bart Van Assche <bvanassche@acm.org>
+Date: Tue, 7 Sep 2021 20:07:42 -0700
+Subject: [PATCH] SNMP-NOTIFICATION-MIB: Fix filter lookup
+
+The notification filter information is stored in one container but during
+filtering, a different container is being used to look for matching filters.
+Change agent/mibgroup/snmp-notification-mib/snmpNotifyFilterTable/snmpNotifyFilterTable_data_storage.h
+and agent/mibgroup/snmp-notification-mib/snmpNotifyFilterTable/snmpNotifyFilterTable_data_access.c
+to expose the data_storage method that creates the container (used when
+actual filtering) so that this method can be used when creating the
+container used to store the notification filters.
+
+Fixes: https://github.com/net-snmp/net-snmp/issues/342
+
+[Backport to 5.8: context adjusted only; 5.8 predates upstream commit
+ 59a6f52f1 that added the ';' after netsnmp_feature_require().]
+---
+ .../snmpNotifyFilterTable/snmpNotifyFilterTable_data_access.c | 4 ++--
+ .../snmpNotifyFilterTable_data_storage.h                      | 1 +
+ 2 files changed, 3 insertions(+), 2 deletions(-)
+
+diff --git a/agent/mibgroup/snmp-notification-mib/snmpNotifyFilterTable/snmpNotifyFilterTable_data_access.c b/agent/mibgroup/snmp-notification-mib/snmpNotifyFilterTable/snmpNotifyFilterTable_data_access.c
+index b91a107102..f6993461c9 100644
+--- a/agent/mibgroup/snmp-notification-mib/snmpNotifyFilterTable/snmpNotifyFilterTable_data_access.c
++++ b/agent/mibgroup/snmp-notification-mib/snmpNotifyFilterTable/snmpNotifyFilterTable_data_access.c
+@@ -21,7 +21,7 @@
+  */
+ #include "snmpNotifyFilterTable.h"
+ 
+-
++#include "snmpNotifyFilterTable_data_storage.h"
+ #include "snmpNotifyFilterTable_data_access.h"
+ 
+ netsnmp_feature_require(snmpNotifyFilterTable_container_get)
+@@ -110,7 +110,7 @@ snmpNotifyFilterTable_container_init(netsnmp_container **container_ptr_ptr)
+      * For advanced users, you can use a custom container. If you
+      * do not create one, one will be created for you.
+      */
+-    *container_ptr_ptr = NULL;
++    *container_ptr_ptr = snmpNotifyFilter_storage_container_create();
+ 
+ }                               /* snmpNotifyFilterTable_container_init */
+ 
+diff --git a/agent/mibgroup/snmp-notification-mib/snmpNotifyFilterTable/snmpNotifyFilterTable_data_storage.h b/agent/mibgroup/snmp-notification-mib/snmpNotifyFilterTable/snmpNotifyFilterTable_data_storage.h
+index e96631ce1c..a09de349b4 100644
+--- a/agent/mibgroup/snmp-notification-mib/snmpNotifyFilterTable/snmpNotifyFilterTable_data_storage.h
++++ b/agent/mibgroup/snmp-notification-mib/snmpNotifyFilterTable/snmpNotifyFilterTable_data_storage.h
+@@ -71,6 +71,7 @@ extern          "C" {
+      *********************************************************************
+      * function declarations
+      */
++    netsnmp_container *snmpNotifyFilter_storage_container_create(void);
+     void            init_snmpNotifyFilterTable_data_storage(void);
+     void            shutdown_snmpNotifyFilterTable_data_storage(void);
+ 
