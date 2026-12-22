@@ -1,0 +1,100 @@
+From 167f3116cd552e71c4a746f3c63ddb710ec05332 Mon Sep 17 00:00:00 2001
+From: Bart Van Assche <bvanassche@acm.org>
+Date: Sun, 3 Oct 2021 17:35:03 -0700
+Subject: [PATCH] SNMP-NOTIFICATION-MIB: Fix a crash during shutdown
+
+This patch fixes the following Valgrind complaint:
+
+Invalid read of size 8
+   at 0x4CBE442: CONTAINER_CLEAR (container.c:505)
+   by 0x49FCE63: _container_free (snmpNotifyFilterTable_interface.c:1882)
+   by 0x49FCE63: _snmpNotifyFilterTable_container_shutdown (snmpNotifyFilterTable_interface.c:1939)
+   by 0x49FCE63: _snmpNotifyFilterTable_shutdown_interface (snmpNotifyFilterTable_interface.c:410)
+   by 0x49D2E4D: shutdown_table_snmpNotifyFilterTable (snmpNotifyFilterTable.c:125)
+   by 0x49D2E87: shutdown_snmpNotifyFilterTable (snmpNotifyFilterTable.c:72)
+   by 0x4A33291: _shutdown_mib_modules (mib_module_shutdown.h:52)
+   by 0x4C8931F: snmp_call_callbacks (callback.c:360)
+   by 0x4C58CA5: snmp_shutdown (snmp_api.c:977)
+   by 0x405203: main (snmpd.c:1087)
+ Address 0x64c6730 is 208 bytes inside a block of size 224 free'd
+   at 0x484317B: free (in /usr/libexec/valgrind/vgpreload_memcheck-amd64-linux.so)
+   by 0x4CBFC80: netsnmp_binary_array_release (container_binary_array.c:205)
+   by 0x4CBFD87: _ba_free (container_binary_array.c:690)
+   by 0x4CBE316: CONTAINER_FREE (container.c:484)
+   by 0x49D2125: shutdown_snmpNotifyFilterTable_data_storage (snmpNotifyFilterTable_data_storage.c:89)
+   by 0x4A33287: _shutdown_mib_modules (mib_module_shutdown.h:51)
+   by 0x4C8931F: snmp_call_callbacks (callback.c:360)
+   by 0x4C58CA5: snmp_shutdown (snmp_api.c:977)
+   by 0x405203: main (snmpd.c:1087)
+ Block was alloc'd at
+   at 0x48455EF: calloc (in /usr/libexec/valgrind/vgpreload_memcheck-amd64-linux.so)
+   by 0x4CBEACD: netsnmp_container_get_binary_array (container_binary_array.c:797)
+   by 0x4CBDC12: netsnmp_container_find (container.c:302)
+   by 0x49D2071: snmpNotifyFilter_storage_container_create (snmpNotifyFilterTable_data_storage.c:58)
+   by 0x49D20F3: init_snmpNotifyFilterTable_data_storage (snmpNotifyFilterTable_data_storage.c:75)
+   by 0x4A3457B: init_mib_modules (mib_module_inits.h:141)
+   by 0x404F89: main (snmpd.c:904)
+---
+ .../snmpNotifyFilterTable_interface.c         | 31 +++++++------------
+ 1 file changed, 12 insertions(+), 19 deletions(-)
+
+diff --git a/agent/mibgroup/snmp-notification-mib/snmpNotifyFilterTable/snmpNotifyFilterTable_interface.c b/agent/mibgroup/snmp-notification-mib/snmpNotifyFilterTable/snmpNotifyFilterTable_interface.c
+index 8cf3ff9737..5a314705cc 100644
+--- a/agent/mibgroup/snmp-notification-mib/snmpNotifyFilterTable/snmpNotifyFilterTable_interface.c
++++ b/agent/mibgroup/snmp-notification-mib/snmpNotifyFilterTable/snmpNotifyFilterTable_interface.c
+@@ -1840,6 +1840,7 @@ _mfd_snmpNotifyFilterTable_irreversible_commit(netsnmp_mib_handler
+  * DATA ACCESS
+  *
+  ***********************************************************************/
++#if 0
+ /**
+  * @internal
+  */
+@@ -1883,6 +1884,7 @@ _container_free(netsnmp_container *container)
+                     (netsnmp_container_obj_func *) _container_item_free,
+                     NULL);
+ }                               /* _container_free */
++#endif
+ 
+ /**
+  * @internal
+@@ -1915,29 +1917,20 @@ _snmpNotifyFilterTable_container_init(snmpNotifyFilterTable_interface_ctx *
+  * shutdown the container with functions or wrappers
+  */
+ void
+- 
+-    
+-    
+-    
+-    
+-    
+-    
+-    
+-    
+-    
+-    
+-    
+-    
+-    
+-    
+-    _snmpNotifyFilterTable_container_shutdown
+-    (snmpNotifyFilterTable_interface_ctx * if_ctx) {
++_snmpNotifyFilterTable_container_shutdown
++    (snmpNotifyFilterTable_interface_ctx *if_ctx)
++{
+     DEBUGMSGTL(("internal:snmpNotifyFilterTable:_snmpNotifyFilterTable_container_shutdown", "called\n"));
+ 
+     snmpNotifyFilterTable_container_shutdown(if_ctx->container);
+ 
+-    _container_free(if_ctx->container);
+-
++    /*
++     * Do not free the container here since
++     * shutdown_snmpNotifyFilterTable_data_storage() will free this container
++     * anyway.
++     */
++    /* _container_free(if_ctx->container); */
++    if_ctx->container = NULL;
+ }                               /* _snmpNotifyFilterTable_container_shutdown */
+ 
+ /***********************************************************************

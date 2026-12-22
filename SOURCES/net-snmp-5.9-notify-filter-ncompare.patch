@@ -1,0 +1,33 @@
+From 64a88cc2fdd3e6f4cb7a66d4c2846da97112494e Mon Sep 17 00:00:00 2001
+From: Bart Van Assche <bvanassche@acm.org>
+Date: Tue, 7 Sep 2021 20:29:51 -0700
+Subject: [PATCH] libsnmp: Provide a default value for
+ netsnmp_container.ncompare
+
+Fixes: https://github.com/net-snmp/net-snmp/issues/342
+---
+ snmplib/container.c | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/snmplib/container.c b/snmplib/container.c
+index 8576400253..6ad04348ef 100644
+--- a/snmplib/container.c
++++ b/snmplib/container.c
+@@ -302,13 +302,16 @@ netsnmp_container_find(const char *type)
+     netsnmp_container *c = ct ? (netsnmp_container *)(ct->factory->produce()) : NULL;
+ 
+     /*
+-     * provide default compare
++     * provide default compare and ncompare
+      */
+     if (c) {
+         if (ct->compare)
+             c->compare = ct->compare;
+         else if (NULL == c->compare)
+             c->compare = netsnmp_compare_netsnmp_index;
++
++        if (NULL == c->ncompare)
++            c->ncompare = netsnmp_ncompare_netsnmp_index;
+     }
+ 
+     return c;

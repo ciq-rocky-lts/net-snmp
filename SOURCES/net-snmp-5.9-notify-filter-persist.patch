@@ -1,0 +1,41 @@
+From 5fd93b05bcfbadb4ba2b69c1ae248a08bf211d49 Mon Sep 17 00:00:00 2001
+From: Bart Van Assche <bvanassche@acm.org>
+Date: Sun, 29 Nov 2026 07:22:29 -0800
+Subject: [PATCH] SNMP-NOTIFICATION-MIB: Persist only nonVolatile and permanent
+ filter rows
+
+Update snmpNotifyFilterTable_container_should_save() to persist only rows
+whose snmpNotifyFilterStorageType is SNMP_STORAGE_NONVOLATILE or
+SNMP_STORAGE_PERMANENT, matching store_snmpNotifyFilterProfileTable().
+Avoid duplicating readOnly static notificationFilter rows from snmpd.conf
+into the persistent configuration file.
+
+Fixes: 9417abf105e7 ("- new MFD snmpNotifyFilterTable")
+
+[CIQ backport to net-snmp 5.9.1: NEWS hunk dropped. Code change as
+ upstream.]
+---
+ .../snmpNotifyFilterTable/snmpNotifyFilterTable.c  |    8 +++++---
+ 1 file changed, 5 insertions(+), 3 deletions(-)
+
+diff --git a/agent/mibgroup/snmp-notification-mib/snmpNotifyFilterTable/snmpNotifyFilterTable.c b/agent/mibgroup/snmp-notification-mib/snmpNotifyFilterTable/snmpNotifyFilterTable.c
+index 947fd65..701c3b3 100644
+--- a/agent/mibgroup/snmp-notification-mib/snmpNotifyFilterTable/snmpNotifyFilterTable.c
++++ b/agent/mibgroup/snmp-notification-mib/snmpNotifyFilterTable/snmpNotifyFilterTable.c
+@@ -223,11 +223,13 @@ int
+     
+     snmpNotifyFilterTable_container_should_save
+     (snmpNotifyFilterTable_rowreq_ctx * rowreq_ctx) {
+-    if (SNMP_STORAGE_VOLATILE ==
++    if (SNMP_STORAGE_NONVOLATILE ==
++        rowreq_ctx->data.snmpNotifyFilterStorageType ||
++        SNMP_STORAGE_PERMANENT ==
+         rowreq_ctx->data.snmpNotifyFilterStorageType)
+-        return 0;
++        return 1;                   /* save the row */
+ 
+-    return 1;                   /* save the row */
++    return 0;
+ }
+ 
+ /**
